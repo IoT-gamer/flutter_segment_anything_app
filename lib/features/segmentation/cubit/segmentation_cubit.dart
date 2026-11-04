@@ -21,6 +21,19 @@ class SegmentationCubit extends Cubit<SegmentationState> {
   OrtSession? _encoderSession;
   OrtSession? _decoderSession;
 
+  // Cached encoder output tensors for the current image
+  OrtValue? _imageEmbed;
+  OrtValue? _highResFeats0;
+  OrtValue? _highResFeats1;
+
+  // Cached static zero-mask inputs for the decoder
+  OrtValue? _emptyMaskInput;
+  OrtValue? _noMaskFlag;
+
+  // Cached raw decoder outputs so morphology toggles don't re-run inference
+  List<double>? _cachedLowResMasks;
+  List<double>? _cachedIouPredictions;
+
   SegmentationCubit() : super(const SegmentationState()) {
     _initOrtSessions();
   }
@@ -34,6 +47,14 @@ class SegmentationCubit extends Cubit<SegmentationState> {
       _decoderSession = await OnnxRuntime().createSessionFromAsset(
         _decoderAssetPath,
       );
+
+      // Pre-allocate static decoder mask inputs once
+      _emptyMaskInput = await OrtValue.fromList(
+        Float32List(1 * 1 * 256 * 256),
+        [1, 1, 256, 256],
+      );
+      _noMaskFlag = await OrtValue.fromList(Float32List.fromList([0.0]), [1]);
+
       emit(state.copyWith(status: SegmentationStatus.modelsReady));
     } catch (e) {
       emit(
@@ -45,7 +66,20 @@ class SegmentationCubit extends Cubit<SegmentationState> {
     }
   }
 
+  Future<void> _disposeEncoderCache() async {
+    await _imageEmbed?.dispose();
+    await _highResFeats0?.dispose();
+    await _highResFeats1?.dispose();
+    _imageEmbed = null;
+    _highResFeats0 = null;
+    _highResFeats1 = null;
+    _cachedLowResMasks = null;
+    _cachedIouPredictions = null;
+  }
+
   Future<void> pickImage() async {
+    if (_encoderSession == null) return;
+
     final picker = ImagePicker();
     final pickedFile = await picker.pickImage(source: ImageSource.gallery);
 
@@ -54,17 +88,51 @@ class SegmentationCubit extends Cubit<SegmentationState> {
       final imageBytes = await imageFile.readAsBytes();
       final originalImage = img.decodeImage(imageBytes);
 
+      if (originalImage == null) {
+        emit(
+          state.copyWith(
+            status: SegmentationStatus.failure,
+            errorMessage: 'Failed to decode selected image.',
+          ),
+        );
+        return;
+      }
+
+      // Show image immediately while encoding embeddings in the background
       emit(
         state.copyWith(
-          status: SegmentationStatus.success,
+          status: SegmentationStatus.processing,
           imageFile: imageFile,
           originalImage: originalImage,
           displayImageData: imageBytes,
-          maskImageData: null,
           points: [],
-          clearMask: true, // Explicitly clear the mask
+          clearMask: true,
+          clearBox: true,
         ),
       );
+
+      try {
+        await _disposeEncoderCache();
+
+        final imageTensor = await _preprocessImage(originalImage);
+        final encoderInputs = {'image': imageTensor};
+        final encoderOutputs = await _encoderSession!.run(encoderInputs);
+        await imageTensor.dispose();
+
+        _imageEmbed = encoderOutputs['image_embed'];
+        _highResFeats0 = encoderOutputs['high_res_feats_0'];
+        _highResFeats1 = encoderOutputs['high_res_feats_1'];
+
+        emit(state.copyWith(status: SegmentationStatus.success));
+      } catch (e) {
+        debugPrint('Encoder Error: $e');
+        emit(
+          state.copyWith(
+            status: SegmentationStatus.failure,
+            errorMessage: 'Failed to encode image: $e',
+          ),
+        );
+      }
     }
   }
 
@@ -76,10 +144,12 @@ class SegmentationCubit extends Cubit<SegmentationState> {
     final updatedPoints = List<SegmentationPoint>.from(state.points)
       ..add(newPoint);
     emit(state.copyWith(points: updatedPoints));
-    _runSegmentation();
+    _runDecoder();
   }
 
   void clearPoints() {
+    _cachedLowResMasks = null;
+    _cachedIouPredictions = null;
     emit(
       state.copyWith(
         points: [],
@@ -104,7 +174,7 @@ class SegmentationCubit extends Cubit<SegmentationState> {
   }
 
   void submitBoundingBox() {
-    _runSegmentation();
+    _runDecoder();
   }
 
   void setClassName(String name) {
@@ -113,73 +183,96 @@ class SegmentationCubit extends Cubit<SegmentationState> {
 
   void toggleFillHoles(bool value) {
     emit(state.copyWith(fillHoles: value));
-    _runSegmentation();
+    _runPostProcessingOnly();
   }
 
   void toggleRemoveIslands(bool value) {
     emit(state.copyWith(removeIslands: value));
-    _runSegmentation();
+    _runPostProcessingOnly();
   }
 
   void toggleSelectLargestArea(bool value) {
     emit(state.copyWith(selectLargestArea: value));
-    _runSegmentation();
+    _runPostProcessingOnly();
   }
 
-  Future<void> _runSegmentation() async {
-    if (_encoderSession == null ||
-        _decoderSession == null ||
-        state.imageFile == null) {
-      return; // Or emit failure state
+  Future<void> _runDecoder() async {
+    if (_decoderSession == null ||
+        _imageEmbed == null ||
+        _highResFeats0 == null ||
+        _highResFeats1 == null ||
+        state.originalImage == null ||
+        state.displayImageData == null) {
+      return;
+    }
+
+    emit(state.copyWith(status: SegmentationStatus.processing));
+
+    Map<String, OrtValue>? pointData;
+    Map<String, OrtValue>? decoderOutputs;
+
+    try {
+      pointData = await _preprocessPoints();
+
+      final Map<String, OrtValue> decoderInputs = {
+        'image_embed': _imageEmbed!,
+        'high_res_feats_0': _highResFeats0!,
+        'high_res_feats_1': _highResFeats1!,
+        'point_coords': pointData['onnx_coord']!,
+        'point_labels': pointData['onnx_label']!,
+        'mask_input': _emptyMaskInput!,
+        'has_mask_input': _noMaskFlag!,
+      };
+
+      decoderOutputs = await _decoderSession!.run(decoderInputs);
+      final lowResMasks = decoderOutputs['low_res_masks']!;
+      final iouPredictions = decoderOutputs['iou_predictions']!;
+
+      _cachedLowResMasks = (await lowResMasks.asFlattenedList()).cast<double>();
+      _cachedIouPredictions = (await iouPredictions.asFlattenedList())
+          .cast<double>();
+
+      await _runPostProcessingOnly();
+    } catch (e) {
+      debugPrint('Segmentation Error: $e');
+      emit(
+        state.copyWith(
+          status: SegmentationStatus.failure,
+          errorMessage: 'Error during segmentation: $e',
+        ),
+      );
+    } finally {
+      // Dispose per-tap tensors to prevent native memory leaks
+      if (pointData != null) {
+        for (final tensor in pointData.values) {
+          await tensor.dispose();
+        }
+      }
+      if (decoderOutputs != null) {
+        for (final tensor in decoderOutputs.values) {
+          await tensor.dispose();
+        }
+      }
+    }
+  }
+
+  Future<void> _runPostProcessingOnly() async {
+    if (_cachedLowResMasks == null ||
+        _cachedIouPredictions == null ||
+        state.originalImage == null ||
+        state.displayImageData == null) {
+      return;
     }
 
     emit(state.copyWith(status: SegmentationStatus.processing));
 
     try {
-      final imageForPreprocess = img.decodeImage(
-        await state.imageFile!.readAsBytes(),
-      )!;
-
-      // Encoder run
-      final imageTensor = await _preprocessImage(imageForPreprocess);
-      final encoderInputs = {'image': imageTensor};
-      final encoderOutputs = await _encoderSession!.run(encoderInputs);
-      final imageEmbed = encoderOutputs['image_embed']!;
-      final highResFeats0 = encoderOutputs['high_res_feats_0']!;
-      final highResFeats1 = encoderOutputs['high_res_feats_1']!;
-
-      // Decoder run
-      final pointData = await _preprocessPoints();
-      final maskInput = await OrtValue.fromList(
-        Float32List(1 * 1 * 256 * 256),
-        [1, 1, 256, 256],
-      );
-      final hasMaskInput = await OrtValue.fromList(
-        Float32List.fromList([0.0]),
-        [1],
-      );
-
-      final Map<String, OrtValue> decoderInputs = {
-        'image_embed': imageEmbed,
-        'high_res_feats_0': highResFeats0,
-        'high_res_feats_1': highResFeats1,
-        'point_coords': pointData['onnx_coord']!,
-        'point_labels': pointData['onnx_label']!,
-        'mask_input': maskInput,
-        'has_mask_input': hasMaskInput,
-      };
-
-      final decoderOutputs = await _decoderSession!.run(decoderInputs);
-      final lowResMasks = decoderOutputs['low_res_masks']!;
-      final iouPredictions = decoderOutputs['iou_predictions']!;
-
       final params = IsolateParams(
-        lowResMasksList: (await lowResMasks.asFlattenedList()).cast<double>(),
-        iouPredictionsList: (await iouPredictions.asFlattenedList())
-            .cast<double>(),
-        originalWidth: imageForPreprocess.width,
-        originalHeight: imageForPreprocess.height,
-        originalImageBytes: await state.imageFile!.readAsBytes(),
+        lowResMasksList: _cachedLowResMasks!,
+        iouPredictionsList: _cachedIouPredictions!,
+        originalWidth: state.originalImage!.width,
+        originalHeight: state.originalImage!.height,
+        originalImageBytes: state.displayImageData!,
         fillHoles: state.fillHoles,
         removeIslands: state.removeIslands,
         selectLargestArea: state.selectLargestArea,
@@ -197,11 +290,11 @@ class SegmentationCubit extends Cubit<SegmentationState> {
         ),
       );
     } catch (e) {
-      debugPrint('Segmentation Error: $e');
+      debugPrint('Post-processing Error: $e');
       emit(
         state.copyWith(
           status: SegmentationStatus.failure,
-          errorMessage: 'Error during segmentation: $e',
+          errorMessage: 'Error during mask post-processing: $e',
         ),
       );
     }
@@ -263,7 +356,6 @@ class SegmentationCubit extends Cubit<SegmentationState> {
       final tempFile = await File(tempPath).writeAsBytes(pngBytes);
       await Gal.putImage(tempFile.path);
 
-      // Use a success message in the state if you want to show a snackbar
       emit(state.copyWith(status: SegmentationStatus.success));
     } catch (e) {
       emit(
@@ -320,7 +412,6 @@ class SegmentationCubit extends Cubit<SegmentationState> {
       pointLabelsList.add(p.label.toDouble());
     }
 
-    // Inject Bounding Box Points
     if (state.boundingBox != null) {
       final box = state.boundingBox!;
       final double modelStartX = box.left * (_modelInputSize / originalWidth);
@@ -329,12 +420,11 @@ class SegmentationCubit extends Cubit<SegmentationState> {
       final double modelEndY = box.bottom * (_modelInputSize / originalHeight);
 
       pointCoordsList.addAll([modelStartX, modelStartY, modelEndX, modelEndY]);
-      pointLabelsList.addAll([2.0, 3.0]); // 2: Top-Left, 3: Bottom-Right
+      pointLabelsList.addAll([2.0, 3.0]);
     }
 
     final int numPoints = pointLabelsList.length;
 
-    // If we have no points and no box, provide a dummy point to prevent ONNX crash
     if (numPoints == 0) {
       pointCoordsList.addAll([0.0, 0.0]);
       pointLabelsList.add(0.0);
@@ -353,9 +443,12 @@ class SegmentationCubit extends Cubit<SegmentationState> {
   }
 
   @override
-  Future<void> close() {
-    _encoderSession?.close();
-    _decoderSession?.close();
+  Future<void> close() async {
+    await _disposeEncoderCache();
+    await _emptyMaskInput?.dispose();
+    await _noMaskFlag?.dispose();
+    await _encoderSession?.close();
+    await _decoderSession?.close();
     return super.close();
   }
 }
