@@ -2,7 +2,7 @@ import 'dart:io';
 import 'package:bloc/bloc.dart';
 import 'package:equatable/equatable.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_onnxruntime/flutter_onnxruntime.dart';
 import 'package:gal/gal.dart';
 import 'package:image/image.dart' as img;
