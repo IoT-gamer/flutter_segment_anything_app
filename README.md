@@ -58,7 +58,7 @@ For more information on the model, please see the official [EdgeTAM repository](
 
 Follow these instructions to get a copy of the project up and running on your local machine.
 ### Prerequisites
-* An installed and configured **Flutter SDK** (Dart SDK >= 3.10.0).
+* An installed and configured **Flutter SDK** (Dart SDK >= 3.14.0).
 * A physical device or emulator for Android or iOS.
 * **CMake** (required by `opencv_dart`'s use of Dart 3.10 **build hooks**).
   * **macOS:** `brew install cmake`
